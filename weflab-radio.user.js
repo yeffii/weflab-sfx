@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weflab Chat Radio TTS 0.8x / 10s
 // @namespace    http://tampermonkey.net/
-// @version      2.2.7-radio
+// @version      2.3.0-radio
 // @description  위플랩 채팅 0.8x/10s TTS + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
