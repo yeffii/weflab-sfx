@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Weflab Chat Radio TTS 0.8x / 10s
+// @name         Weflab Chat Radio TTS 0.8x / All-Read
 // @namespace    http://tampermonkey.net/
-// @version      2.3.0-radio
-// @description  위플랩 채팅 0.8x/10s TTS + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
+// @version      2.3.2-radio
+// @description  위플랩 채팅 0.8x 전량리딩 + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -14,12 +14,15 @@
 
     if (!('speechSynthesis' in window)) return;
 
-    const COOLDOWN_MS = 10000;
+    const COOLDOWN_MS = 0;
+    const SYSTEM_GAP_MS = 2500;
     const RATE = 0.8;
-    const DEDUP_MS = 1500;
+    const DEDUP_MS = 400;
     const AUDIO_VOLUME = 1.0;
     const AUDIO_FALLBACK_MS = 2500;
-    const AUDIO_VER = '20261214_6';
+    const TTS_START_GRACE_MS = 4500;
+    const PENDING_QUEUE_MAX = 30;
+    const AUDIO_VER = '20261214_8';
 
     const WEATHER_LABEL = '단계동';
     const WEATHER_LAT = 37.3422;
@@ -68,9 +71,7 @@
     const SHIELD_COMPACT_PATTERN = /ㅅㅂ|시팔꺼|십팔꺼|시팔|씨팔|좃나|ㅈㄴ|존나|조옷물|조옺물|좃물|좆물|좃|좆|좉|십물|씹물|씨입물|씻|씹|ㅄ|ㅂㅅ|빙신|병신|뵹신|븅신|붕신|봉신|빙시|핑시|빙구|띠리|얼빵|띨빵|모자른|멍청|닥쳐|주둥이|아가리|후장|똥꼬|자지|보지|색스|섹스|쌕쓰|쎅쓰|쎅스|쌕스|오럴|오랄|커링|사까시|후까시|시오후키|야동|ㅗ|凸/;
     const SHIELD_EN_WORD_PATTERN = /\b(?:sex|oral|jav)\b/i;
 
-    // 정치·국가·종교 차단 키워드 배열 (줄 단위 추가/주석 처리로 간편 관리, 일상 오탐 단어 제외)
     const POLITICS_RELIGION_KEYWORDS = [
-        // 대한민국 역대 대통령 및 주요 정치인
         '이승만', '윤보선', '박정희', '최규하', '전두환', '노태우',
         '김영삼', '김대중', '노무현', '이명박', '박근혜', '문재인', '윤석열',
         '이재명', '한동훈', '조국혁신당', '이준석', '홍준표', '안철수', '오세훈',
@@ -78,28 +79,23 @@
         '김기현', '권성동', '정청래', '박찬대', '우원식',
         '김일성', '김정일', '김정은', '김여정',
 
-        // 정치 일반 ('대선', '조국' 단독 등 일상 오탐 유발 단어 제외)
         '대통령', '국회의원', '국회', '여당', '야당',
         '민주당', '국민의힘', '국힘', '개혁신당', '정의당',
         '정치인', '정치', '탄핵', '계엄', '내란', '총선', '지방선거',
         '좌파', '우파', '수구', '극우', '극좌', '빨갱이', '토착왜구', '종북', '친일파', '독재',
 
-        // 세계 주요 통치자 및 역사 인물
         '트럼프', '바이든', '오바마', '해리스', '푸틴', '시진핑',
         '기시다', '이시바', '아베신조', '다카이치', '젤렌스키',
         '네타냐후', '하메네이', '모디', '마크롱', '숄츠', '스타머',
         '히틀러', '스탈린', '마오쩌둥',
 
-        // 기독교·천주교
         '기독교', '개신교', '천주교', '가톨릭', '예수님', '예수', '그리스도',
         '하나님', '하느님', '성경', '복음', '십자가', '교회', '성당',
         '목사', '전도사', '신부님', '수녀님', '주기도문', '할렐루야', '아멘',
 
-        // 불교 ('극락', '윤회' 등 게임/일상 드립 오탐 단어 제외)
         '불교', '부처님', '부처', '석가모니', '스님', '사찰',
         '불경', '반야심경', '금강경', '나무아미타불', '관세음보살', '연등',
 
-        // 힌두교·유대교·이슬람교
         '힌두교', '브라만', '비슈누', '시바신', '크리슈나', '카스트', '베다', '우파니샤드',
         '유대교', '야훼', '여호와', '토라', '탈무드', '랍비', '시나고그', '시오니즘', '안식일',
         '이슬람교', '이슬람', '무슬림', '알라신', '알라', '꾸란', '코란',
@@ -169,11 +165,13 @@
     const lastUrlByRule = {};
     const lastRarePlayedAt = {};
 
-    let latestText = '';
+    const pendingQueue = [];
     let lastSpokenText = '';
     let lastSpokenAt = 0;
+    let lastSystemAt = 0;
     let speakStartedAt = 0;
     let speakWatchdogId = null;
+    let ttsStartTimerId = null;
     let timerId = null;
     let retroAraTimerId = null;
     let timeGreetingTimerId = null;
@@ -184,6 +182,16 @@
     let pendingDoubleMinKey = '';
     let cachedKoVoice = null;
     let cachedWeatherTail = '';
+
+    function enqueueChatText(text) {
+        if (!text) return;
+        const tail = pendingQueue[pendingQueue.length - 1];
+        if (tail === text) return;
+        pendingQueue.push(text);
+        if (pendingQueue.length > PENDING_QUEUE_MAX) {
+            pendingQueue.shift();
+        }
+    }
 
     function normalizeShieldText(text) {
         if (!text) return '';
@@ -226,6 +234,10 @@
             clearTimeout(speakWatchdogId);
             speakWatchdogId = null;
         }
+        if (ttsStartTimerId !== null) {
+            clearTimeout(ttsStartTimerId);
+            ttsStartTimerId = null;
+        }
     }
 
     function stopActiveAudio() {
@@ -250,7 +262,7 @@
     }
 
     function estimateMaxSpeechMs(text) {
-        return Math.min(25000, Math.max(8000, text.length * 260));
+        return Math.min(25000, Math.max(9000, text.length * 320));
     }
 
     function isWhiteText(el) {
@@ -345,20 +357,38 @@
         if (koVoice) utter.voice = koVoice;
 
         let settled = false;
+        let hasStarted = false;
+
         const finish = () => {
             if (settled) return;
             settled = true;
+            lastSpokenAt = Date.now();
             resetSpeechState({ cancelEngine: false });
             scheduleNext();
         };
 
+        utter.onstart = () => {
+            hasStarted = true;
+            if (ttsStartTimerId !== null) {
+                clearTimeout(ttsStartTimerId);
+                ttsStartTimerId = null;
+            }
+        };
         utter.onend = finish;
         utter.onerror = finish;
 
         speakWatchdogId = setTimeout(() => {
             resetSpeechState({ cancelEngine: true });
+            lastSpokenAt = Date.now();
             scheduleNext();
         }, estimateMaxSpeechMs(text));
+
+        ttsStartTimerId = setTimeout(() => {
+            if (settled || hasStarted) return;
+            if (!activeAudio && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                finish();
+            }
+        }, TTS_START_GRACE_MS);
 
         try {
             if (window.speechSynthesis.paused) {
@@ -367,14 +397,7 @@
             window.speechSynthesis.speak(utter);
         } catch (_) {
             finish();
-            return;
         }
-
-        setTimeout(() => {
-            if (isSpeaking && !activeAudio && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-                finish();
-            }
-        }, 1200);
     }
 
     function playAudioSequence(rules, { ignoreDedup = true, fallbackLabel = '효과음' } = {}) {
@@ -388,12 +411,16 @@
 
         lastSpokenText = firstName;
         lastSpokenAt = now;
+        lastSystemAt = now;
         speakStartedAt = now;
         isSpeaking = true;
 
         let idx = 0;
 
         const finishAll = () => {
+            const doneAt = Date.now();
+            lastSpokenAt = doneAt;
+            lastSystemAt = doneAt;
             resetSpeechState({ cancelEngine: false });
             scheduleNext();
         };
@@ -488,7 +515,7 @@
     function flushPendingDoubleMinute() {
         if (!pendingDoubleMinKey) return false;
         if (isSpeaking) return false;
-        if (Date.now() - lastSpokenAt < COOLDOWN_MS) return false;
+        if (Date.now() - lastSystemAt < SYSTEM_GAP_MS) return false;
 
         pendingDoubleMinKey = '';
         playAudioSequence([DOUBLE_MINUTE_AUDIO], {
@@ -514,17 +541,21 @@
 
     function scheduleNext() {
         if (timerId !== null) return;
+        if (!pendingQueue.length && !pendingDoubleMinKey) return;
         const elapsed = Date.now() - lastSpokenAt;
         const wait = Math.max(0, COOLDOWN_MS - elapsed);
 
         timerId = setTimeout(() => {
             timerId = null;
-            if (isSpeaking) return;
+            if (isSpeaking) {
+                scheduleNext();
+                return;
+            }
             if (flushPendingDoubleMinute()) return;
-            if (latestText) {
-                const pick = latestText;
-                latestText = '';
+            if (pendingQueue.length > 0) {
+                const pick = pendingQueue.shift();
                 speakNow(pick);
+                if (pendingQueue.length > 0) scheduleNext();
             }
         }, wait);
     }
@@ -534,7 +565,7 @@
 
         retroAraTimerId = setTimeout(() => {
             retroAraTimerId = null;
-            if (!isSpeaking && Date.now() - lastSpokenAt >= COOLDOWN_MS) {
+            if (!isSpeaking && Date.now() - lastSystemAt >= SYSTEM_GAP_MS) {
                 playAudioSequence([RETRO_ARA_AUDIO], {
                     ignoreDedup: true,
                     fallbackLabel: RETRO_ARA_AUDIO.label
@@ -575,7 +606,7 @@
 
         timeGreetingTimerId = setTimeout(() => {
             timeGreetingTimerId = null;
-            if (!isSpeaking && Date.now() - lastSpokenAt >= COOLDOWN_MS) {
+            if (!isSpeaking && Date.now() - lastSystemAt >= SYSTEM_GAP_MS) {
                 const jpRule = getTimeGreetingRule(new Date());
                 const bonusRule = {
                     name: 'kr_bonus_greeting',
@@ -663,12 +694,17 @@
 
         if (isSpeaking && speakStartedAt > 0 && Date.now() - speakStartedAt > 26000) {
             resetSpeechState({ cancelEngine: true });
+            lastSpokenAt = Date.now();
             scheduleNext();
             return;
         }
 
         if (!isSpeaking) {
-            flushPendingDoubleMinute();
+            if (flushPendingDoubleMinute()) return;
+            if (pendingQueue.length > 0 && Date.now() - lastSpokenAt >= COOLDOWN_MS) {
+                const pick = pendingQueue.shift();
+                speakNow(pick);
+            }
         }
     }, 3000);
 
@@ -715,11 +751,10 @@
                 text = text.replace(/\s+/g, ' ').trim();
                 if (!text) continue;
 
-                latestText = text;
+                enqueueChatText(text);
                 if (!isSpeaking && Date.now() - lastSpokenAt >= COOLDOWN_MS) {
-                    const pick = latestText;
-                    latestText = '';
-                    speakNow(pick);
+                    const pick = pendingQueue.shift();
+                    if (pick) speakNow(pick);
                 } else {
                     scheduleNext();
                 }
