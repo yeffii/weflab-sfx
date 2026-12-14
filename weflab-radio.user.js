@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weflab Chat Radio TTS 0.8x / All-Read
 // @namespace    http://tampermonkey.net/
-// @version      2.3.2-radio
+// @version      2.3.3-radio
 // @description  위플랩 채팅 0.8x 전량리딩 + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -17,12 +17,13 @@
     const COOLDOWN_MS = 0;
     const SYSTEM_GAP_MS = 2500;
     const RATE = 0.8;
-    const DEDUP_MS = 400;
+    const DEDUP_MS = 2500;
+    const RECENT_CHAT_TTL_MS = 6000;
     const AUDIO_VOLUME = 1.0;
     const AUDIO_FALLBACK_MS = 2500;
     const TTS_START_GRACE_MS = 4500;
     const PENDING_QUEUE_MAX = 30;
-    const AUDIO_VER = '20261214_8';
+    const AUDIO_VER = '20261214_9';
 
     const WEATHER_LABEL = '단계동';
     const WEATHER_LAT = 37.3422;
@@ -164,6 +165,7 @@
 
     const lastUrlByRule = {};
     const lastRarePlayedAt = {};
+    const recentChatMap = new Map();
 
     const pendingQueue = [];
     let lastSpokenText = '';
@@ -183,10 +185,25 @@
     let cachedKoVoice = null;
     let cachedWeatherTail = '';
 
+    function pruneRecentChats(now) {
+        for (const [k, ts] of recentChatMap.entries()) {
+            if (now - ts > RECENT_CHAT_TTL_MS) {
+                recentChatMap.delete(k);
+            }
+        }
+    }
+
     function enqueueChatText(text) {
         if (!text) return;
-        const tail = pendingQueue[pendingQueue.length - 1];
-        if (tail === text) return;
+        const now = Date.now();
+        pruneRecentChats(now);
+
+        if (text === lastSpokenText && now - lastSpokenAt < Math.max(DEDUP_MS, RECENT_CHAT_TTL_MS)) return;
+        const prevTs = recentChatMap.get(text) || 0;
+        if (now - prevTs < RECENT_CHAT_TTL_MS) return;
+        if (pendingQueue.includes(text)) return;
+
+        recentChatMap.set(text, now);
         pendingQueue.push(text);
         if (pendingQueue.length > PENDING_QUEUE_MAX) {
             pendingQueue.shift();
@@ -343,7 +360,7 @@
         const now = Date.now();
         if (!ignoreDedup && text === lastSpokenText && now - lastSpokenAt < DEDUP_MS) return;
 
-        resetSpeechState({ cancelEngine: false });
+        resetSpeechState({ cancelEngine: true });
 
         lastSpokenText = text;
         lastSpokenAt = now;
@@ -421,7 +438,7 @@
             const doneAt = Date.now();
             lastSpokenAt = doneAt;
             lastSystemAt = doneAt;
-            resetSpeechState({ cancelEngine: false });
+            resetSpeechState({ cancelEngine: true });
             scheduleNext();
         };
 
@@ -443,7 +460,7 @@
                 stepDone = true;
                 stopActiveAudio();
                 if (idx === 1) {
-                    resetSpeechState({ cancelEngine: false });
+                    resetSpeechState({ cancelEngine: true });
                     speakTtsNow(fallbackLabel, { ignoreDedup: true });
                 } else {
                     playNext();
