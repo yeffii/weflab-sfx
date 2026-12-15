@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Weflab Chat Radio TTS 0.8x / All-Read
 // @namespace    http://tampermonkey.net/
-// @version      2.3.3-radio
-// @description  위플랩 채팅 0.8x 전량리딩 + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
+// @version      2.3.4-radio
+// @description  위플랩 채팅 0.8x 전량리딩 + 우회욕방지(what_the_burger) + 정치종교차단(yametekudasai) + 쌍숫자분(00/11/22/33/44/55) + 오랜만 자동응답 + 레어(애교오니쨩10m/소림승15m) + 키워드 효과음 + 5분 일·한 인사 콤보 + 5분 아라쨩 낭독 + 10분 비영리 후원안내 + 단계동 기온·체감온도 시보 + 안드FF 안전장치
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -23,7 +23,7 @@
     const AUDIO_FALLBACK_MS = 2500;
     const TTS_START_GRACE_MS = 4500;
     const PENDING_QUEUE_MAX = 30;
-    const AUDIO_VER = '20261214_9';
+    const AUDIO_VER = '20261214_10';
 
     const WEATHER_LABEL = '단계동';
     const WEATHER_LAT = 37.3422;
@@ -44,6 +44,15 @@
         name: 'retro_ara',
         label: 'retro lover 아라쨩 낭독',
         url: 'https://raw.githubusercontent.com/yeffii/weflab-sfx/main/sexy_retro_ara.mp3',
+        volume: 1.0
+    };
+
+    const BAEKWON_SPONSOR_INTERVAL_MS = 10 * 60 * 1000;
+    const BAEKWON_SPONSOR_INITIAL_DELAY_MS = 5 * 60 * 1000;
+    const BAEKWON_SPONSOR_AUDIO = {
+        name: 'baekwon_sponsor_notice',
+        label: '비영리 후원안내 (백원 스폰서 공지)',
+        url: 'https://raw.githubusercontent.com/yeffii/weflab-sfx/main/baekwon_sponsor_notice.mp3',
         volume: 1.0
     };
 
@@ -176,6 +185,7 @@
     let ttsStartTimerId = null;
     let timerId = null;
     let retroAraTimerId = null;
+    let baekwonSponsorTimerId = null;
     let timeGreetingTimerId = null;
     let isSpeaking = false;
     let activeAudio = null;
@@ -592,6 +602,21 @@
         }, delayMs);
     }
 
+    function scheduleBaekwonSponsor(delayMs = BAEKWON_SPONSOR_INTERVAL_MS) {
+        if (baekwonSponsorTimerId !== null) clearTimeout(baekwonSponsorTimerId);
+
+        baekwonSponsorTimerId = setTimeout(() => {
+            baekwonSponsorTimerId = null;
+            if (!isSpeaking && Date.now() - lastSystemAt >= SYSTEM_GAP_MS) {
+                playAudioSequence([BAEKWON_SPONSOR_AUDIO], {
+                    ignoreDedup: true,
+                    fallbackLabel: BAEKWON_SPONSOR_AUDIO.label
+                });
+            }
+            scheduleBaekwonSponsor(BAEKWON_SPONSOR_INTERVAL_MS);
+        }, delayMs);
+    }
+
     function getTimeGreetingRule(now = new Date()) {
         const hour = now.getHours();
         if (hour >= 5 && hour < 10) {
@@ -739,12 +764,14 @@
                 flushPendingDoubleMinute();
             }
             scheduleRetroAra(RETRO_ARA_INTERVAL_MS);
+            scheduleBaekwonSponsor(BAEKWON_SPONSOR_INTERVAL_MS);
             scheduleTimeGreeting(TIME_GREETING_INTERVAL_MS);
             refreshWeatherTemp();
         }
     });
 
     scheduleRetroAra(RETRO_ARA_INITIAL_DELAY_MS);
+    scheduleBaekwonSponsor(BAEKWON_SPONSOR_INITIAL_DELAY_MS);
     scheduleTimeGreeting(TIME_GREETING_INTERVAL_MS);
     refreshWeatherTemp();
     setInterval(refreshWeatherTemp, WEATHER_REFRESH_MS);
