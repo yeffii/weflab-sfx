@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Weflab Chat Radio TTS Minimal
+// @name         Weflab White Chat TTS Only
 // @namespace    http://tampermonkey.net/
-// @version      2.4.0-radio
-// @description  위플랩 채팅 TTS + 정각/30분 시간 시보 (미니멀 모드)
+// @version      2.4.1-radio
+// @description  위플랩 흰색 채팅 텍스트 순수 TTS 리딩 (시보/날씨/MP3 제거)
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -17,8 +17,8 @@
     const RATE = 0.8;
     const DEDUP_MS = 2500;
     const RECENT_CHAT_TTL_MS = 6000;
-    const PENDING_QUEUE_MAX = 30;
-    const TTS_START_GRACE_MS = 4500;
+    const QUEUE_MAX = 30;
+    const START_GRACE_MS = 4500;
 
     const queue = [];
     const recentChatMap = new Map();
@@ -27,9 +27,9 @@
     let speakStartedAt = 0;
     let lastSpokenText = '';
     let lastSpokenAt = 0;
-    let lastChimeKey = '';
     let watchdogId = null;
-    let startGraceId = null;
+    let graceId = null;
+    let warmedUp = false;
     let cachedKoVoice = null;
 
     function pickKoreanVoice() {
@@ -46,14 +46,30 @@
         });
     }
 
+    function warmupSpeech() {
+        if (warmedUp) return;
+        warmedUp = true;
+        try {
+            pickKoreanVoice();
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+            const probe = new SpeechSynthesisUtterance(' ');
+            probe.lang = 'ko-KR';
+            probe.volume = 0;
+            window.speechSynthesis.speak(probe);
+        } catch (_) {}
+    }
+
+    document.addEventListener('pointerdown', warmupSpeech, { once: true, passive: true });
+    document.addEventListener('keydown', warmupSpeech, { once: true, passive: true });
+
     function clearTimers() {
         if (watchdogId !== null) {
             clearTimeout(watchdogId);
             watchdogId = null;
         }
-        if (startGraceId !== null) {
-            clearTimeout(startGraceId);
-            startGraceId = null;
+        if (graceId !== null) {
+            clearTimeout(graceId);
+            graceId = null;
         }
     }
 
@@ -76,22 +92,19 @@
         }
     }
 
-    function enqueue(text, { priority = false } = {}) {
+    function enqueue(text) {
         if (!text) return;
         const now = Date.now();
         pruneRecent(now);
 
-        if (!priority) {
-            if (text === lastSpokenText && now - lastSpokenAt < DEDUP_MS) return;
-            const prev = recentChatMap.get(text) || 0;
-            if (now - prev < RECENT_CHAT_TTL_MS) return;
-            if (queue.includes(text)) return;
-            recentChatMap.set(text, now);
-            queue.push(text);
-            if (queue.length > PENDING_QUEUE_MAX) queue.shift();
-        } else {
-            queue.unshift(text);
-        }
+        if (text === lastSpokenText && now - lastSpokenAt < DEDUP_MS) return;
+        const prev = recentChatMap.get(text) || 0;
+        if (now - prev < RECENT_CHAT_TTL_MS) return;
+        if (queue.includes(text)) return;
+
+        recentChatMap.set(text, now);
+        queue.push(text);
+        if (queue.length > QUEUE_MAX) queue.shift();
 
         drainQueue();
     }
@@ -100,7 +113,7 @@
         return Math.min(25000, Math.max(9000, text.length * 320));
     }
 
-    function speakText(text) {
+    function speakNext(text) {
         if (!text) return;
         resetState({ cancelEngine: false });
 
@@ -128,9 +141,9 @@
 
         utter.onstart = () => {
             started = true;
-            if (startGraceId !== null) {
-                clearTimeout(startGraceId);
-                startGraceId = null;
+            if (graceId !== null) {
+                clearTimeout(graceId);
+                graceId = null;
             }
         };
         utter.onend = finish;
@@ -142,12 +155,12 @@
             drainQueue();
         }, estimateMaxMs(text));
 
-        startGraceId = setTimeout(() => {
+        graceId = setTimeout(() => {
             if (settled || started) return;
             if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
                 finish();
             }
-        }, TTS_START_GRACE_MS);
+        }, START_GRACE_MS);
 
         try {
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
@@ -159,43 +172,13 @@
 
     function drainQueue() {
         if (isSpeaking || queue.length === 0) return;
-        const next = queue.shift();
-        speakText(next);
-    }
-
-    function formatTimeChime(now) {
-        const min = now.getMinutes();
-        if (min !== 0 && min !== 30) return null;
-
-        const h24 = now.getHours();
-        const period = h24 < 12 ? '오전' : '오후';
-        const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
-
-        if (min === 0) return `${period} ${h12}시 정각입니다.`;
-        return `${period} ${h12}시 30분입니다.`;
-    }
-
-    function checkTimeChime() {
-        const now = new Date();
-        const min = now.getMinutes();
-        const sec = now.getSeconds();
-        if ((min !== 0 && min !== 30) || sec > 2) return;
-
-        const key = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${min}`;
-        if (key === lastChimeKey) return;
-        lastChimeKey = key;
-
-        const msg = formatTimeChime(now);
-        if (!msg) return;
-
-        resetState({ cancelEngine: true });
-        enqueue(msg, { priority: true });
+        speakNext(queue.shift());
     }
 
     function isWhiteText(el) {
         if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
         const m = window.getComputedStyle(el).color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-        return m && +m[1] >= 235 && +m[2] >= 235 && +m[3] >= 235;
+        return m && +m[1] >= 220 && +m[2] >= 220 && +m[3] >= 220;
     }
 
     function extractWhiteTexts(root) {
@@ -213,6 +196,14 @@
 
     const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
+            if (m.type === 'characterData') {
+                const parent = m.target && m.target.parentElement;
+                if (parent && isWhiteText(parent)) {
+                    const text = (m.target.nodeValue || '').replace(/\s+/g, ' ').trim();
+                    if (text) enqueue(text);
+                }
+                continue;
+            }
             for (const node of m.addedNodes) {
                 let text = '';
                 if (node.nodeType === Node.ELEMENT_NODE) {
@@ -228,7 +219,11 @@
 
     function startWatch() {
         if (document.body) {
-            observer.observe(document.body, { childList: true, subtree: true });
+            observer.observe(document.body, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
         }
     }
 
@@ -263,7 +258,4 @@
             drainQueue();
         }
     });
-
-    setInterval(checkTimeChime, 1000);
-    checkTimeChime();
 })();
