@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Weflab White Chat TTS Only (Single Default)
+// @name         Weflab White Chat TTS Only (Samsung Echo)
 // @namespace    http://tampermonkey.net/
-// @version      2.4.6-radio
-// @description  위플랩 흰색 채팅 기본 엔진 1회 단발 TTS (실험용)
+// @version      2.4.7-radio
+// @description  위플랩 흰색 채팅 삼성 TTS 3단 에코(피치 상향 1.15/1.25/1.32) + 장문/큐 밀림 시 에코 스킵
 // @match        https://weflab.com/page/*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -14,9 +14,16 @@
 
     if (!('speechSynthesis' in window)) return;
 
-    const RATE = 1.0;
+    const ECHO_STAGES = [
+        { rate: 1.0,  pitch: 1.15, volume: 1.00, gapAfterMs: 500 },
+        { rate: 0.82, pitch: 1.25, volume: 0.65, gapAfterMs: 600 },
+        { rate: 0.68, pitch: 1.32, volume: 0.35, gapAfterMs: 0 }
+    ];
+    const LONG_TEXT_SKIP_ECHO_LEN = 28;
+    const QUEUE_SKIP_ECHO_THRESHOLD = 6;
+
     const DEDUP_MS = 2500;
-    const RECENT_CHAT_TTL_MS = 6000;
+    const RECENT_CHAT_TTL_MS = 18000;
     const QUEUE_MAX = 30;
     const START_GRACE_MS = 8000;
 
@@ -29,6 +36,7 @@
     let lastEnqueuedAt = 0;
     let watchdogId = null;
     let graceId = null;
+    let gapTimerId = null;
     let warmedUp = false;
     let cachedKoVoice = null;
 
@@ -75,6 +83,10 @@
             clearTimeout(graceId);
             graceId = null;
         }
+        if (gapTimerId !== null) {
+            clearTimeout(gapTimerId);
+            gapTimerId = null;
+        }
     }
 
     function resetState({ cancelEngine = false } = {}) {
@@ -104,32 +116,47 @@
         if (text === lastEnqueuedText && now - lastEnqueuedAt < DEDUP_MS) return;
         const prev = recentChatMap.get(text) || 0;
         if (now - prev < RECENT_CHAT_TTL_MS) return;
-        if (queue.includes(text)) return;
+        if (queue.some((item) => item.text === text)) return;
 
         recentChatMap.set(text, now);
         lastEnqueuedText = text;
         lastEnqueuedAt = now;
 
-        queue.push(text);
-        if (queue.length > QUEUE_MAX) queue.shift();
+        const stages = (text.length > LONG_TEXT_SKIP_ECHO_LEN || queue.length >= QUEUE_SKIP_ECHO_THRESHOLD)
+            ? [ECHO_STAGES[0]]
+            : ECHO_STAGES;
+
+        for (const st of stages) {
+            queue.push({
+                text,
+                rate: st.rate,
+                pitch: st.pitch,
+                volume: st.volume,
+                gapAfterMs: st.gapAfterMs
+            });
+            if (queue.length > QUEUE_MAX * ECHO_STAGES.length) queue.shift();
+        }
 
         drainQueue();
     }
 
-    function estimateMaxMs(text) {
-        return Math.min(35000, Math.max(10000, Math.round(text.length * 320)));
+    function estimateMaxMs(text, rate) {
+        const speedFactor = 0.8 / Math.max(0.4, rate);
+        return Math.min(35000, Math.max(10000, Math.round(text.length * 340 * speedFactor)));
     }
 
-    function speakNext(text) {
-        if (!text) return;
+    function speakNext(item) {
+        if (!item || !item.text) return;
         resetState({ cancelEngine: false });
 
         isSpeaking = true;
         speakStartedAt = Date.now();
 
-        const utter = new SpeechSynthesisUtterance(text);
+        const utter = new SpeechSynthesisUtterance(item.text);
         utter.lang = 'ko-KR';
-        utter.rate = RATE;
+        utter.rate = item.rate;
+        utter.pitch = item.pitch;
+        utter.volume = item.volume;
 
         const voice = pickKoreanVoice();
         if (voice) {
@@ -143,124 +170,20 @@
             if (settled) return;
             settled = true;
             resetState({ cancelEngine: false });
-            drainQueue();
+
+            const nextItem = queue[0];
+            const delay = (nextItem && nextItem.text === item.text) ? item.gapAfterMs : 0;
+
+            if (delay > 0) {
+                gapTimerId = setTimeout(() => {
+                    gapTimerId = null;
+                    drainQueue();
+                }, delay);
+            } else {
+                drainQueue();
+            }
         };
 
         utter.onstart = () => {
             started = true;
             if (graceId !== null) {
-                clearTimeout(graceId);
-                graceId = null;
-            }
-        };
-        utter.onend = finish;
-        utter.onerror = finish;
-
-        watchdogId = setTimeout(() => {
-            resetState({ cancelEngine: true });
-            drainQueue();
-        }, estimateMaxMs(text));
-
-        graceId = setTimeout(() => {
-            if (settled || started) return;
-            if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-                finish();
-            }
-        }, START_GRACE_MS);
-
-        try {
-            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            window.speechSynthesis.speak(utter);
-        } catch (_) {
-            finish();
-        }
-    }
-
-    function drainQueue() {
-        if (isSpeaking || queue.length === 0) return;
-        speakNext(queue.shift());
-    }
-
-    function isWhiteText(el) {
-        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-        const m = window.getComputedStyle(el).color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-        return m && +m[1] >= 220 && +m[2] >= 220 && +m[3] >= 220;
-    }
-
-    function extractWhiteTexts(root) {
-        const out = [];
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-        let node;
-        while ((node = walker.nextNode())) {
-            const val = node.nodeValue ? node.nodeValue.trim() : '';
-            if (val && node.parentElement && isWhiteText(node.parentElement)) {
-                out.push(val);
-            }
-        }
-        return out.join(' ').trim();
-    }
-
-    const observer = new MutationObserver((mutations) => {
-        for (const m of mutations) {
-            if (m.type === 'characterData') {
-                const parent = m.target && m.target.parentElement;
-                if (parent && isWhiteText(parent)) {
-                    const text = (m.target.nodeValue || '').replace(/\s+/g, ' ').trim();
-                    if (text) enqueue(text);
-                }
-                continue;
-            }
-            for (const node of m.addedNodes) {
-                let text = '';
-                if (node.nodeType === Node.ELEMENT_NODE) {
-                    text = extractWhiteTexts(node);
-                } else if (node.nodeType === Node.TEXT_NODE && node.parentElement && isWhiteText(node.parentElement)) {
-                    text = (node.nodeValue || '').trim();
-                }
-                text = text.replace(/\s+/g, ' ').trim();
-                if (text) enqueue(text);
-            }
-        }
-    });
-
-    function startWatch() {
-        if (document.body) {
-            observer.observe(document.body, {
-                childList: true,
-                subtree: true,
-                characterData: true
-            });
-        }
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', startWatch);
-    } else {
-        startWatch();
-    }
-
-    setInterval(() => {
-        try {
-            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        } catch (_) {}
-
-        if (isSpeaking && speakStartedAt > 0 && Date.now() - speakStartedAt > 36000) {
-            resetState({ cancelEngine: true });
-            drainQueue();
-            return;
-        }
-        drainQueue();
-    }, 3000);
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-            try {
-                if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            } catch (_) {}
-            if (isSpeaking && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-                resetState({ cancelEngine: false });
-            }
-            drainQueue();
-        }
-    });
-})();
