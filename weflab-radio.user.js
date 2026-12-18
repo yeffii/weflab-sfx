@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         Chzzk Studio Chat Pure Text TTS 2.4.20
-// @version      2.4.20
+// @name         Chzzk Studio Chat Pure Text + SFX TTS 2.4.21
+// @version      2.4.21
 // @match        https://chzzk.naver.com/live/df957c4ee733b527602d03ab1a1c3180/chat?studio=true*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -19,6 +19,11 @@
     const SPEECH_RATE = 0.8;
     const NICK_BODY_PAUSE_MS = 450;
     const QUEUE_GAP_MS = 180;
+
+    const SFX_GREETING_URL = 'https://raw.githubusercontent.com/yeffii/weflab-sfx/main/anyonghaseyo.mp3';
+    const SFX_KK_URL = 'https://raw.githubusercontent.com/yeffii/weflab-sfx/main/zzz.mp3';
+
+    const GREETING_WORDS = ['안녕하세요', '반가워요', '안녕하십니까'];
 
     const BLOCKED_PHRASES = [
         '채팅을 입력해주세요',
@@ -39,6 +44,7 @@
     let graceTimer = null;
     let pauseTimer = null;
     let warmed = false;
+    let currentAudio = null;
 
     function warmup() {
         if (warmed) return;
@@ -50,6 +56,21 @@
             u.volume = 0;
             window.speechSynthesis.speak(u);
         } catch (_) {}
+
+        for (const url of [SFX_GREETING_URL, SFX_KK_URL]) {
+            try {
+                const probe = new Audio(url);
+                probe.preload = 'auto';
+                probe.volume = 0;
+                const p = probe.play();
+                if (p && typeof p.then === 'function') {
+                    p.then(() => {
+                        probe.pause();
+                        probe.currentTime = 0;
+                    }).catch(() => {});
+                }
+            } catch (_) {}
+        }
     }
 
     document.addEventListener('pointerdown', warmup, { once: true, passive: true });
@@ -74,6 +95,13 @@
         clearTimers();
         speakingFlag = false;
         startedAt = 0;
+        if (currentAudio) {
+            try {
+                currentAudio.pause();
+                currentAudio.currentTime = 0;
+            } catch (_) {}
+            currentAudio = null;
+        }
         if (doCancel) {
             try {
                 window.speechSynthesis.cancel();
@@ -98,6 +126,23 @@
             if (norm.includes(phrase)) return true;
         }
         return false;
+    }
+
+    function matchSfxUrl(text) {
+        const clean = (text || '').replace(/\s+/g, ' ').trim();
+        if (!clean) return null;
+
+        for (const word of GREETING_WORDS) {
+            if (clean.includes(word)) {
+                return SFX_GREETING_URL;
+            }
+        }
+
+        if (/ㅋ{2,}/.test(clean)) {
+            return SFX_KK_URL;
+        }
+
+        return null;
     }
 
     function splitNicknameAndBody(clean) {
@@ -132,8 +177,11 @@
         lastSig = key;
         lastAt = now;
 
+        const sfxUrl = matchSfxUrl(clean);
         queue.push({
+            type: sfxUrl ? 'sfx' : 'tts',
             text: clean,
+            sfxUrl,
             pauseAfterMs: typeof pauseAfterMs === 'number' ? pauseAfterMs : QUEUE_GAP_MS
         });
         if (queue.length > QUEUE_MAX) queue.shift();
@@ -142,6 +190,14 @@
     function enqueue(text) {
         const clean = (text || '').replace(/\s+/g, ' ').trim();
         if (isBlockedText(clean)) return;
+
+        const matchedWhole = matchSfxUrl(clean);
+        if (matchedWhole) {
+            const fullKey = `sfx:${clean}:${Math.floor(Date.now() / 600)}`;
+            pushSingleQueueItem(clean, QUEUE_GAP_MS, fullKey);
+            drainQueue();
+            return;
+        }
 
         const parts = splitNicknameAndBody(clean);
         if (parts.length === 2) {
@@ -161,17 +217,12 @@
     }
 
     function speakNext(item) {
-        if (!item || !item.text) return;
+        if (!item) return;
         resetState(false);
 
-        const text = item.text;
         const pauseAfterMs = item.pauseAfterMs || 0;
-
         speakingFlag = true;
         startedAt = Date.now();
-
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.rate = SPEECH_RATE;
 
         let done = false;
         let started = false;
@@ -189,6 +240,7 @@
             }
             speakingFlag = false;
             startedAt = 0;
+            currentAudio = null;
 
             if (pauseAfterMs > 0 && queue.length > 0) {
                 pauseTimer = setTimeout(() => {
@@ -199,6 +251,43 @@
                 drainQueue();
             }
         };
+
+        if (item.type === 'sfx' && item.sfxUrl) {
+            watchdogTimer = setTimeout(() => {
+                resetState(true);
+                drainQueue();
+            }, 12000);
+
+            try {
+                const audio = new Audio(item.sfxUrl);
+                currentAudio = audio;
+                audio.preload = 'auto';
+                audio.onplay = () => {
+                    started = true;
+                };
+                audio.onended = finish;
+                audio.onerror = finish;
+
+                const playPromise = audio.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(() => {
+                        finish();
+                    });
+                }
+            } catch (_) {
+                finish();
+            }
+            return;
+        }
+
+        const text = item.text;
+        if (!text) {
+            finish();
+            return;
+        }
+
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.rate = SPEECH_RATE;
 
         utter.onstart = () => {
             started = true;
