@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         Chzzk Studio Chat Pure Text + SFX TTS 2.4.21
-// @version      2.4.21
+// @name         Chzzk Studio Chat Pure Text + SFX TTS 2.4.22
+// @version      2.4.22
 // @match        https://chzzk.naver.com/live/df957c4ee733b527602d03ab1a1c3180/chat?studio=true*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -14,6 +14,7 @@
 
     const DEDUP_MS = 2500;
     const RECENT_TTL_MS = 18000;
+    const SFX_GUARD_TTL_MS = 8000;
     const QUEUE_MAX = 30;
     const START_GRACE_MS = 8000;
     const SPEECH_RATE = 0.8;
@@ -35,6 +36,8 @@
 
     const queue = [];
     const recentMap = new Map();
+    const sfxGuardMap = new Map();
+    const audioCache = new Map();
 
     let speakingFlag = false;
     let startedAt = 0;
@@ -43,38 +46,54 @@
     let watchdogTimer = null;
     let graceTimer = null;
     let pauseTimer = null;
-    let warmed = false;
+    let audioUnlocked = false;
     let currentAudio = null;
+    let pendingAutoplayItem = null;
+    let audioCtx = null;
 
-    function warmup() {
-        if (warmed) return;
-        warmed = true;
+    function getAudioInstance(url) {
+        if (!audioCache.has(url)) {
+            const el = new Audio(url);
+            el.preload = 'auto';
+            audioCache.set(url, el);
+        }
+        return audioCache.get(url);
+    }
+
+    function unlockAudioOnGesture() {
         try {
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            const u = new SpeechSynthesisUtterance(' ');
-            u.rate = SPEECH_RATE;
-            u.volume = 0;
-            window.speechSynthesis.speak(u);
         } catch (_) {}
 
-        for (const url of [SFX_GREETING_URL, SFX_KK_URL]) {
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        if (AudioContextCtor) {
             try {
-                const probe = new Audio(url);
-                probe.preload = 'auto';
-                probe.volume = 0;
-                const p = probe.play();
-                if (p && typeof p.then === 'function') {
-                    p.then(() => {
-                        probe.pause();
-                        probe.currentTime = 0;
-                    }).catch(() => {});
+                if (!audioCtx) audioCtx = new AudioContextCtor();
+                if (audioCtx.state === 'suspended') {
+                    audioCtx.resume().catch(() => {});
                 }
             } catch (_) {}
         }
+
+        if (!audioUnlocked) {
+            for (const url of [SFX_GREETING_URL, SFX_KK_URL]) {
+                try {
+                    const base = getAudioInstance(url);
+                    base.load();
+                } catch (_) {}
+            }
+        }
+
+        if (pendingAutoplayItem && !speakingFlag && pauseTimer === null) {
+            const retryItem = pendingAutoplayItem;
+            pendingAutoplayItem = null;
+            speakNext(retryItem);
+        }
     }
 
-    document.addEventListener('pointerdown', warmup, { once: true, passive: true });
-    document.addEventListener('keydown', warmup, { once: true, passive: true });
+    document.addEventListener('pointerdown', unlockAudioOnGesture, { passive: true });
+    document.addEventListener('keydown', unlockAudioOnGesture, { passive: true });
+    document.addEventListener('click', unlockAudioOnGesture, { passive: true });
 
     function clearTimers() {
         if (watchdogTimer !== null) {
@@ -109,10 +128,15 @@
         }
     }
 
-    function pruneRecent(now) {
+    function pruneMaps(now) {
         for (const [k, ts] of recentMap.entries()) {
             if (now - ts > RECENT_TTL_MS) {
                 recentMap.delete(k);
+            }
+        }
+        for (const [k, ts] of sfxGuardMap.entries()) {
+            if (now - ts > SFX_GUARD_TTL_MS) {
+                sfxGuardMap.delete(k);
             }
         }
     }
@@ -145,6 +169,16 @@
         return null;
     }
 
+    function isGuardedByRecentSfx(clean, now) {
+        for (const [prevClean, ts] of sfxGuardMap.entries()) {
+            if (now - ts > SFX_GUARD_TTL_MS) continue;
+            if (clean === prevClean || prevClean.includes(clean) || clean.includes(prevClean)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function splitNicknameAndBody(clean) {
         const colonMatch = clean.match(/^([^\s:：]{1,24})\s*[:：]\s*(.+)$/);
         if (colonMatch) {
@@ -161,14 +195,8 @@
         return [clean];
     }
 
-    function pushSingleQueueItem(text, pauseAfterMs, dedupKey) {
-        const clean = (text || '').replace(/\s+/g, ' ').trim();
-        if (isBlockedText(clean)) return;
-
-        const now = Date.now();
-        pruneRecent(now);
-
-        const key = dedupKey || clean;
+    function pushSingleQueueItem(itemObj, dedupKey, now) {
+        const key = dedupKey || itemObj.text;
         if (key === lastSig && now - lastAt < DEDUP_MS) return;
         const prev = recentMap.get(key) || 0;
         if (now - prev < RECENT_TTL_MS) return;
@@ -177,13 +205,7 @@
         lastSig = key;
         lastAt = now;
 
-        const sfxUrl = matchSfxUrl(clean);
-        queue.push({
-            type: sfxUrl ? 'sfx' : 'tts',
-            text: clean,
-            sfxUrl,
-            pauseAfterMs: typeof pauseAfterMs === 'number' ? pauseAfterMs : QUEUE_GAP_MS
-        });
+        queue.push(itemObj);
         if (queue.length > QUEUE_MAX) queue.shift();
     }
 
@@ -191,22 +213,78 @@
         const clean = (text || '').replace(/\s+/g, ' ').trim();
         if (isBlockedText(clean)) return;
 
+        const now = Date.now();
+        pruneMaps(now);
+
         const matchedWhole = matchSfxUrl(clean);
         if (matchedWhole) {
-            const fullKey = `sfx:${clean}:${Math.floor(Date.now() / 600)}`;
-            pushSingleQueueItem(clean, QUEUE_GAP_MS, fullKey);
+            sfxGuardMap.set(clean, now);
+            const parts = splitNicknameAndBody(clean);
+            if (parts.length === 2) {
+                const [nick, body] = parts;
+                if (!matchSfxUrl(nick)) {
+                    pushSingleQueueItem({
+                        type: 'tts',
+                        text: nick,
+                        sfxUrl: null,
+                        pauseAfterMs: NICK_BODY_PAUSE_MS
+                    }, `sfx-nick:${nick}:${Math.floor(now / 1200)}`, now);
+                }
+            }
+            pushSingleQueueItem({
+                type: 'sfx',
+                text: clean,
+                sfxUrl: matchedWhole,
+                pauseAfterMs: QUEUE_GAP_MS
+            }, `sfx:${matchedWhole}:${clean}`, now);
             drainQueue();
+            return;
+        }
+
+        if (isGuardedByRecentSfx(clean, now)) {
             return;
         }
 
         const parts = splitNicknameAndBody(clean);
         if (parts.length === 2) {
             const [nick, body] = parts;
-            const fullKey = `${nick}::${body}::${Math.floor(Date.now() / 600)}`;
-            pushSingleQueueItem(nick, NICK_BODY_PAUSE_MS, `${fullKey}:nick`);
-            pushSingleQueueItem(body, QUEUE_GAP_MS, `${fullKey}:body`);
+            const bodySfx = matchSfxUrl(body);
+            if (bodySfx) {
+                sfxGuardMap.set(clean, now);
+                pushSingleQueueItem({
+                    type: 'tts',
+                    text: nick,
+                    sfxUrl: null,
+                    pauseAfterMs: NICK_BODY_PAUSE_MS
+                }, `sfx-nick:${nick}:${Math.floor(now / 1200)}`, now);
+                pushSingleQueueItem({
+                    type: 'sfx',
+                    text: body,
+                    sfxUrl: bodySfx,
+                    pauseAfterMs: QUEUE_GAP_MS
+                }, `sfx:${bodySfx}:${body}`, now);
+            } else {
+                const fullKey = `${nick}::${body}::${Math.floor(now / 600)}`;
+                pushSingleQueueItem({
+                    type: 'tts',
+                    text: nick,
+                    sfxUrl: null,
+                    pauseAfterMs: NICK_BODY_PAUSE_MS
+                }, `${fullKey}:nick`, now);
+                pushSingleQueueItem({
+                    type: 'tts',
+                    text: body,
+                    sfxUrl: null,
+                    pauseAfterMs: QUEUE_GAP_MS
+                }, `${fullKey}:body`, now);
+            }
         } else {
-            pushSingleQueueItem(clean, QUEUE_GAP_MS, clean);
+            pushSingleQueueItem({
+                type: 'tts',
+                text: clean,
+                sfxUrl: null,
+                pauseAfterMs: QUEUE_GAP_MS
+            }, clean, now);
         }
 
         drainQueue();
@@ -227,7 +305,7 @@
         let done = false;
         let started = false;
 
-        const finish = () => {
+        const finish = (keepPendingForGesture) => {
             if (done) return;
             done = true;
             if (watchdogTimer !== null) {
@@ -241,6 +319,11 @@
             speakingFlag = false;
             startedAt = 0;
             currentAudio = null;
+
+            if (keepPendingForGesture) {
+                pendingAutoplayItem = item;
+                return;
+            }
 
             if (pauseAfterMs > 0 && queue.length > 0) {
                 pauseTimer = setTimeout(() => {
@@ -264,25 +347,31 @@
                 audio.preload = 'auto';
                 audio.onplay = () => {
                     started = true;
+                    audioUnlocked = true;
+                    pendingAutoplayItem = null;
                 };
-                audio.onended = finish;
-                audio.onerror = finish;
+                audio.onended = () => finish(false);
+                audio.onerror = () => finish(false);
 
                 const playPromise = audio.play();
                 if (playPromise && typeof playPromise.catch === 'function') {
-                    playPromise.catch(() => {
-                        finish();
+                    playPromise.catch((err) => {
+                        if (err && err.name === 'NotAllowedError') {
+                            finish(true);
+                        } else {
+                            finish(false);
+                        }
                     });
                 }
             } catch (_) {
-                finish();
+                finish(false);
             }
             return;
         }
 
         const text = item.text;
         if (!text) {
-            finish();
+            finish(false);
             return;
         }
 
@@ -296,8 +385,8 @@
                 graceTimer = null;
             }
         };
-        utter.onend = finish;
-        utter.onerror = finish;
+        utter.onend = () => finish(false);
+        utter.onerror = () => finish(false);
 
         watchdogTimer = setTimeout(() => {
             resetState(true);
@@ -307,7 +396,7 @@
         graceTimer = setTimeout(() => {
             if (done || started) return;
             if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-                finish();
+                finish(false);
             }
         }, START_GRACE_MS);
 
@@ -315,12 +404,12 @@
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
             window.speechSynthesis.speak(utter);
         } catch (_) {
-            finish();
+            finish(false);
         }
     }
 
     function drainQueue() {
-        if (speakingFlag || pauseTimer !== null || queue.length === 0) return;
+        if (speakingFlag || pauseTimer !== null || pendingAutoplayItem !== null || queue.length === 0) return;
         speakNext(queue.shift());
     }
 
