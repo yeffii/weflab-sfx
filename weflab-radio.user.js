@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Weflab TTS 2.4.9
-// @version      2.4.9
-// @match        https://weflab.com/page/*
+// @name         Weflab Magenta Stroke TTS 2.4.17 (Rate 0.8)
+// @version      2.4.17
+// @match        https://weflab.com/page/hN_G2suUlWRrZg/1*
 // @grant        none
 // ==/UserScript==
 
@@ -11,74 +11,53 @@
     if (!('speechSynthesis' in window)) return;
 
     const DEDUP_MS = 2500;
-    const RECENT_CHAT_TTL_MS = 18000;
+    const RECENT_TTL_MS = 18000;
     const QUEUE_MAX = 30;
     const START_GRACE_MS = 8000;
+    const SPEECH_RATE = 0.8;
 
     const queue = [];
-    const recentChatMap = new Map();
+    const recentMap = new Map();
 
-    let isSpeaking = false;
-    let speakStartedAt = 0;
-    let lastEnqueuedText = '';
-    let lastEnqueuedAt = 0;
-    let watchdogId = null;
-    let graceId = null;
-    let warmedUp = false;
-    let cachedKoVoice = null;
+    let speakingFlag = false;
+    let startedAt = 0;
+    let lastText = '';
+    let lastAt = 0;
+    let watchdogTimer = null;
+    let graceTimer = null;
+    let warmed = false;
 
-    function pickKoreanVoice() {
-        if (cachedKoVoice) return cachedKoVoice;
-        const voices = window.speechSynthesis.getVoices() || [];
-        if (!voices.length) return null;
-        cachedKoVoice =
-            voices.find((v) => /ko(-|_)?KR/i.test(v.lang)) ||
-            voices.find((v) => /^ko\b/i.test(v.lang)) ||
-            null;
-        return cachedKoVoice;
-    }
-
-    if (typeof window.speechSynthesis.addEventListener === 'function') {
-        window.speechSynthesis.addEventListener('voiceschanged', () => {
-            cachedKoVoice = null;
-            pickKoreanVoice();
-        });
-    }
-
-    function warmupSpeech(forceSpeak) {
-        if (warmedUp && !forceSpeak) return;
-        warmedUp = true;
+    function warmup() {
+        if (warmed) return;
+        warmed = true;
         try {
-            pickKoreanVoice();
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            const probe = new SpeechSynthesisUtterance(forceSpeak ? 'TTS 테스트' : ' ');
-            probe.lang = 'ko-KR';
-            if (!forceSpeak) probe.volume = 0;
-            const voice = pickKoreanVoice();
-            if (voice) probe.voice = voice;
-            window.speechSynthesis.speak(probe);
+            const u = new SpeechSynthesisUtterance(' ');
+            u.rate = SPEECH_RATE;
+            u.volume = 0;
+            window.speechSynthesis.speak(u);
         } catch (_) {}
     }
 
-    document.addEventListener('pointerdown', () => warmupSpeech(false), { once: true, passive: true });
-    document.addEventListener('keydown', () => warmupSpeech(false), { once: true, passive: true });
+    document.addEventListener('pointerdown', warmup, { once: true, passive: true });
+    document.addEventListener('keydown', warmup, { once: true, passive: true });
 
     function clearTimers() {
-        if (watchdogId !== null) {
-            clearTimeout(watchdogId);
-            watchdogId = null;
+        if (watchdogTimer !== null) {
+            clearTimeout(watchdogTimer);
+            watchdogTimer = null;
         }
-        if (graceId !== null) {
-            clearTimeout(graceId);
-            graceId = null;
+        if (graceTimer !== null) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
         }
     }
 
-    function resetState(cancelEngine) {
+    function resetState(doCancel) {
         clearTimers();
-        isSpeaking = false;
-        speakStartedAt = 0;
-        if (cancelEngine) {
+        speakingFlag = false;
+        startedAt = 0;
+        if (doCancel) {
             try {
                 window.speechSynthesis.cancel();
             } catch (_) {}
@@ -86,9 +65,9 @@
     }
 
     function pruneRecent(now) {
-        for (const [text, ts] of recentChatMap.entries()) {
-            if (now - ts > RECENT_CHAT_TTL_MS) {
-                recentChatMap.delete(text);
+        for (const [k, ts] of recentMap.entries()) {
+            if (now - ts > RECENT_TTL_MS) {
+                recentMap.delete(k);
             }
         }
     }
@@ -98,14 +77,14 @@
         const now = Date.now();
         pruneRecent(now);
 
-        if (text === lastEnqueuedText && now - lastEnqueuedAt < DEDUP_MS) return;
-        const prev = recentChatMap.get(text) || 0;
-        if (now - prev < RECENT_CHAT_TTL_MS) return;
+        if (text === lastText && now - lastAt < DEDUP_MS) return;
+        const prev = recentMap.get(text) || 0;
+        if (now - prev < RECENT_TTL_MS) return;
         if (queue.includes(text)) return;
 
-        recentChatMap.set(text, now);
-        lastEnqueuedText = text;
-        lastEnqueuedAt = now;
+        recentMap.set(text, now);
+        lastText = text;
+        lastAt = now;
 
         queue.push(text);
         if (queue.length > QUEUE_MAX) queue.shift();
@@ -113,50 +92,47 @@
         drainQueue();
     }
 
-    function estimateMaxMs(text) {
-        return Math.min(35000, Math.max(10000, Math.round(text.length * 340)));
+    function maxWaitMs(text) {
+        return Math.min(45000, Math.max(12000, Math.round((text.length * 340) / SPEECH_RATE)));
     }
 
     function speakNext(text) {
         if (!text) return;
         resetState(false);
 
-        isSpeaking = true;
-        speakStartedAt = Date.now();
+        speakingFlag = true;
+        startedAt = Date.now();
 
         const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = 'ko-KR';
+        utter.rate = SPEECH_RATE;
 
-        const voice = pickKoreanVoice();
-        if (voice) utter.voice = voice;
-
-        let settled = false;
+        let done = false;
         let started = false;
 
         const finish = () => {
-            if (settled) return;
-            settled = true;
+            if (done) return;
+            done = true;
             resetState(false);
             drainQueue();
         };
 
         utter.onstart = () => {
             started = true;
-            if (graceId !== null) {
-                clearTimeout(graceId);
-                graceId = null;
+            if (graceTimer !== null) {
+                clearTimeout(graceTimer);
+                graceTimer = null;
             }
         };
         utter.onend = finish;
         utter.onerror = finish;
 
-        watchdogId = setTimeout(() => {
+        watchdogTimer = setTimeout(() => {
             resetState(true);
             drainQueue();
-        }, estimateMaxMs(text));
+        }, maxWaitMs(text));
 
-        graceId = setTimeout(() => {
-            if (settled || started) return;
+        graceTimer = setTimeout(() => {
+            if (done || started) return;
             if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
                 finish();
             }
@@ -171,28 +147,49 @@
     }
 
     function drainQueue() {
-        if (isSpeaking || queue.length === 0) return;
+        if (speakingFlag || queue.length === 0) return;
         speakNext(queue.shift());
     }
 
-    function isChatLightText(el) {
-        if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-        const color = window.getComputedStyle(el).color;
-        const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
-        if (!m) return false;
-        const alpha = m[4] === undefined ? 1 : parseFloat(m[4]);
-        return alpha > 0.2 && +m[1] >= 180 && +m[2] >= 180 && +m[3] >= 180;
+    function hasMagentaColor(str) {
+        if (!str) return false;
+        const s = str.toLowerCase().replace(/\s+/g, '');
+        if (s.includes('#ff00ff') || s.includes('#f0f') || s.includes('magenta') || s.includes('fuchsia')) {
+            return true;
+        }
+        return /rgba?\(255,0,255(?:,(?:0?\.\d+|1(?:\.0)?))?\)/.test(s);
     }
 
-    function extractLightTexts(root) {
+    function isMagentaTarget(el) {
+        let cur = el;
+        while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+            const cs = window.getComputedStyle(cur);
+            if (
+                hasMagentaColor(cs.webkitTextStrokeColor) ||
+                hasMagentaColor(cs.textShadow) ||
+                hasMagentaColor(cs.borderTopColor) ||
+                hasMagentaColor(cs.borderRightColor) ||
+                hasMagentaColor(cs.borderBottomColor) ||
+                hasMagentaColor(cs.borderLeftColor) ||
+                hasMagentaColor(cs.outlineColor) ||
+                hasMagentaColor(cs.color)
+            ) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
+    function extractMagentaTexts(root) {
         const out = [];
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-        let node;
-        while ((node = walker.nextNode())) {
-            const val = node.nodeValue ? node.nodeValue.trim() : '';
-            if (val && node.parentElement && isChatLightText(node.parentElement)) {
-                out.push(val);
-            }
+        let n;
+        while ((n = walker.nextNode())) {
+            const val = n.nodeValue ? n.nodeValue.trim() : '';
+            const p = n.parentElement;
+            if (!val || !p) continue;
+            if (isMagentaTarget(p)) out.push(val);
         }
         return out.join(' ').trim();
     }
@@ -200,55 +197,28 @@
     const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
             if (m.type === 'characterData') {
-                const parent = m.target && m.target.parentElement;
-                if (parent && isChatLightText(parent)) {
-                    const text = (m.target.nodeValue || '').replace(/\s+/g, ' ').trim();
-                    if (text) enqueue(text);
+                const p = m.target && m.target.parentElement;
+                if (p && isMagentaTarget(p)) {
+                    const t = (m.target.nodeValue || '').replace(/\s+/g, ' ').trim();
+                    if (t) enqueue(t);
                 }
                 continue;
             }
             for (const node of m.addedNodes) {
-                let text = '';
+                let t = '';
                 if (node.nodeType === Node.ELEMENT_NODE) {
-                    if (node.dataset && node.dataset.weflabTtsUi === '1') continue;
-                    text = extractLightTexts(node);
-                } else if (node.nodeType === Node.TEXT_NODE && node.parentElement && isChatLightText(node.parentElement)) {
-                    text = (node.nodeValue || '').trim();
+                    t = extractMagentaTexts(node);
+                } else if (node.nodeType === Node.TEXT_NODE && node.parentElement && isMagentaTarget(node.parentElement)) {
+                    t = (node.nodeValue || '').trim();
                 }
-                text = text.replace(/\s+/g, ' ').trim();
-                if (text) enqueue(text);
+                t = t.replace(/\s+/g, ' ').trim();
+                if (t) enqueue(t);
             }
         }
     });
 
-    function mountTestButton() {
-        if (document.getElementById('weflab-tts-test-btn')) return;
-        const btn = document.createElement('button');
-        btn.id = 'weflab-tts-test-btn';
-        btn.dataset.weflabTtsUi = '1';
-        btn.textContent = 'TTS';
-        btn.style.cssText = [
-            'position:fixed',
-            'right:10px',
-            'bottom:14px',
-            'z-index:99999',
-            'padding:6px 10px',
-            'font-size:12px',
-            'border-radius:8px',
-            'border:1px solid rgba(255,255,255,0.35)',
-            'background:rgba(20,20,20,0.75)',
-            'color:#fff'
-        ].join(';');
-        btn.addEventListener('click', () => {
-            resetState(true);
-            warmupSpeech(true);
-        });
-        document.body.appendChild(btn);
-    }
-
-    function startWatch() {
+    function initWatch() {
         if (!document.body) return;
-        mountTestButton();
         observer.observe(document.body, {
             childList: true,
             subtree: true,
@@ -257,9 +227,9 @@
     }
 
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', startWatch);
+        document.addEventListener('DOMContentLoaded', initWatch);
     } else {
-        startWatch();
+        initWatch();
     }
 
     setInterval(() => {
@@ -267,7 +237,7 @@
             if (window.speechSynthesis.paused) window.speechSynthesis.resume();
         } catch (_) {}
 
-        if (isSpeaking && speakStartedAt > 0 && Date.now() - speakStartedAt > 36000) {
+        if (speakingFlag && startedAt > 0 && Date.now() - startedAt > 46000) {
             resetState(true);
             drainQueue();
             return;
@@ -280,7 +250,7 @@
             try {
                 if (window.speechSynthesis.paused) window.speechSynthesis.resume();
             } catch (_) {}
-            if (isSpeaking && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+            if (speakingFlag && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
                 resetState(false);
             }
             drainQueue();
