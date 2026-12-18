@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         Chzzk Studio Chat Pure Text TTS 2.4.18
-// @version      2.4.18
+// @name         Chzzk Studio Chat Pure Text TTS 2.4.20
+// @version      2.4.20
 // @match        https://chzzk.naver.com/live/df957c4ee733b527602d03ab1a1c3180/chat?studio=true*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
@@ -17,6 +17,8 @@
     const QUEUE_MAX = 30;
     const START_GRACE_MS = 8000;
     const SPEECH_RATE = 0.8;
+    const NICK_BODY_PAUSE_MS = 450;
+    const QUEUE_GAP_MS = 180;
 
     const BLOCKED_PHRASES = [
         '채팅을 입력해주세요',
@@ -31,10 +33,11 @@
 
     let speakingFlag = false;
     let startedAt = 0;
-    let lastText = '';
+    let lastSig = '';
     let lastAt = 0;
     let watchdogTimer = null;
     let graceTimer = null;
+    let pauseTimer = null;
     let warmed = false;
 
     function warmup() {
@@ -60,6 +63,10 @@
         if (graceTimer !== null) {
             clearTimeout(graceTimer);
             graceTimer = null;
+        }
+        if (pauseTimer !== null) {
+            clearTimeout(pauseTimer);
+            pauseTimer = null;
         }
     }
 
@@ -93,24 +100,58 @@
         return false;
     }
 
-    function enqueue(text) {
+    function splitNicknameAndBody(clean) {
+        const colonMatch = clean.match(/^([^\s:：]{1,24})\s*[:：]\s*(.+)$/);
+        if (colonMatch) {
+            return [colonMatch[1].trim(), colonMatch[2].trim()];
+        }
+
+        const tokens = clean.split(' ').filter(Boolean);
+        if (tokens.length >= 2 && tokens[0].length <= 16) {
+            const nick = tokens[0];
+            const body = tokens.slice(1).join(' ').trim();
+            if (body) return [nick, body];
+        }
+
+        return [clean];
+    }
+
+    function pushSingleQueueItem(text, pauseAfterMs, dedupKey) {
         const clean = (text || '').replace(/\s+/g, ' ').trim();
         if (isBlockedText(clean)) return;
 
         const now = Date.now();
         pruneRecent(now);
 
-        if (clean === lastText && now - lastAt < DEDUP_MS) return;
-        const prev = recentMap.get(clean) || 0;
+        const key = dedupKey || clean;
+        if (key === lastSig && now - lastAt < DEDUP_MS) return;
+        const prev = recentMap.get(key) || 0;
         if (now - prev < RECENT_TTL_MS) return;
-        if (queue.includes(clean)) return;
 
-        recentMap.set(clean, now);
-        lastText = clean;
+        recentMap.set(key, now);
+        lastSig = key;
         lastAt = now;
 
-        queue.push(clean);
+        queue.push({
+            text: clean,
+            pauseAfterMs: typeof pauseAfterMs === 'number' ? pauseAfterMs : QUEUE_GAP_MS
+        });
         if (queue.length > QUEUE_MAX) queue.shift();
+    }
+
+    function enqueue(text) {
+        const clean = (text || '').replace(/\s+/g, ' ').trim();
+        if (isBlockedText(clean)) return;
+
+        const parts = splitNicknameAndBody(clean);
+        if (parts.length === 2) {
+            const [nick, body] = parts;
+            const fullKey = `${nick}::${body}::${Math.floor(Date.now() / 600)}`;
+            pushSingleQueueItem(nick, NICK_BODY_PAUSE_MS, `${fullKey}:nick`);
+            pushSingleQueueItem(body, QUEUE_GAP_MS, `${fullKey}:body`);
+        } else {
+            pushSingleQueueItem(clean, QUEUE_GAP_MS, clean);
+        }
 
         drainQueue();
     }
@@ -119,9 +160,12 @@
         return Math.min(45000, Math.max(12000, Math.round((text.length * 340) / SPEECH_RATE)));
     }
 
-    function speakNext(text) {
-        if (!text) return;
+    function speakNext(item) {
+        if (!item || !item.text) return;
         resetState(false);
+
+        const text = item.text;
+        const pauseAfterMs = item.pauseAfterMs || 0;
 
         speakingFlag = true;
         startedAt = Date.now();
@@ -135,8 +179,25 @@
         const finish = () => {
             if (done) return;
             done = true;
-            resetState(false);
-            drainQueue();
+            if (watchdogTimer !== null) {
+                clearTimeout(watchdogTimer);
+                watchdogTimer = null;
+            }
+            if (graceTimer !== null) {
+                clearTimeout(graceTimer);
+                graceTimer = null;
+            }
+            speakingFlag = false;
+            startedAt = 0;
+
+            if (pauseAfterMs > 0 && queue.length > 0) {
+                pauseTimer = setTimeout(() => {
+                    pauseTimer = null;
+                    drainQueue();
+                }, pauseAfterMs);
+            } else {
+                drainQueue();
+            }
         };
 
         utter.onstart = () => {
@@ -170,17 +231,18 @@
     }
 
     function drainQueue() {
-        if (speakingFlag || queue.length === 0) return;
+        if (speakingFlag || pauseTimer !== null || queue.length === 0) return;
         speakNext(queue.shift());
+    }
+
+    function isIgnoredParent(el) {
+        return !el || Boolean(el.closest('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]'));
     }
 
     function extractPureTexts(root) {
         if (!root) return '';
         if (root.nodeType === Node.TEXT_NODE) {
-            const p = root.parentElement;
-            if (!p || p.closest('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]')) {
-                return '';
-            }
+            if (isIgnoredParent(root.parentElement)) return '';
             return root.nodeValue || '';
         }
         if (root.nodeType !== Node.ELEMENT_NODE) return '';
@@ -192,10 +254,7 @@
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
         let n;
         while ((n = walker.nextNode())) {
-            const p = n.parentElement;
-            if (!p || p.closest('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]')) {
-                continue;
-            }
+            if (isIgnoredParent(n.parentElement)) continue;
             const val = (n.nodeValue || '').trim();
             if (val) parts.push(val);
         }
@@ -204,6 +263,14 @@
 
     const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
+            if (m.type === 'characterData') {
+                const target = m.target;
+                if (target && !isIgnoredParent(target.parentElement)) {
+                    const t = extractPureTexts(target);
+                    if (t) enqueue(t);
+                }
+                continue;
+            }
             for (const node of m.addedNodes) {
                 const t = extractPureTexts(node);
                 if (t) enqueue(t);
@@ -215,7 +282,8 @@
         if (!document.body) return;
         observer.observe(document.body, {
             childList: true,
-            subtree: true
+            subtree: true,
+            characterData: true
         });
     }
 
