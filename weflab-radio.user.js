@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Weflab Magenta Stroke TTS 2.4.17 (Rate 0.8)
-// @version      2.4.17
-// @match        https://weflab.com/page/hN_G2suUlWRrZg/1*
+// @name         Chzzk Studio Chat Pure Text TTS 2.4.18
+// @version      2.4.18
+// @match        https://chzzk.naver.com/live/df957c4ee733b527602d03ab1a1c3180/chat?studio=true*
 // @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @grant        none
@@ -17,6 +17,14 @@
     const QUEUE_MAX = 30;
     const START_GRACE_MS = 8000;
     const SPEECH_RATE = 0.8;
+
+    const BLOCKED_PHRASES = [
+        '채팅을 입력해주세요',
+        '쾌적한 시청 환경을 위해 일부 메시지는 필터링 됩니다',
+        '클린 라이브 채팅 문화 만들기에 동참해 주세요',
+        '본인 인증 전용 채팅이 해제 되었습니다',
+        '본인 인증 전용 채팅이 해제되었습니다'
+    ];
 
     const queue = [];
     const recentMap = new Map();
@@ -74,21 +82,34 @@
         }
     }
 
+    function isBlockedText(text) {
+        if (!text) return true;
+        const norm = text.replace(/\s+/g, ' ').trim();
+        if (!norm) return true;
+        if (norm === '공지') return true;
+        for (const phrase of BLOCKED_PHRASES) {
+            if (norm.includes(phrase)) return true;
+        }
+        return false;
+    }
+
     function enqueue(text) {
-        if (!text) return;
+        const clean = (text || '').replace(/\s+/g, ' ').trim();
+        if (isBlockedText(clean)) return;
+
         const now = Date.now();
         pruneRecent(now);
 
-        if (text === lastText && now - lastAt < DEDUP_MS) return;
-        const prev = recentMap.get(text) || 0;
+        if (clean === lastText && now - lastAt < DEDUP_MS) return;
+        const prev = recentMap.get(clean) || 0;
         if (now - prev < RECENT_TTL_MS) return;
-        if (queue.includes(text)) return;
+        if (queue.includes(clean)) return;
 
-        recentMap.set(text, now);
-        lastText = text;
+        recentMap.set(clean, now);
+        lastText = clean;
         lastAt = now;
 
-        queue.push(text);
+        queue.push(clean);
         if (queue.length > QUEUE_MAX) queue.shift();
 
         drainQueue();
@@ -153,60 +174,79 @@
         speakNext(queue.shift());
     }
 
-    function hasMagentaColor(str) {
-        if (!str) return false;
-        const s = str.toLowerCase().replace(/\s+/g, '');
-        if (s.includes('#ff00ff') || s.includes('#f0f') || s.includes('magenta') || s.includes('fuchsia')) {
-            return true;
-        }
-        return /rgba?\(255,0,255(?:,(?:0?\.\d+\vert{}1(?:\.0)?))?\)/.test(s);
-    }
-
-    function isMagentaTarget(el) {
-        let cur = el;
-        while (cur && cur.nodeType === Node.ELEMENT_NODE) {
-            const cs = window.getComputedStyle(cur);
-            if (
-                hasMagentaColor(cs.webkitTextStrokeColor) ||
-                hasMagentaColor(cs.textShadow) ||
-                hasMagentaColor(cs.borderTopColor) ||
-                hasMagentaColor(cs.borderRightColor) ||
-                hasMagentaColor(cs.borderBottomColor) ||
-                hasMagentaColor(cs.borderLeftColor) ||
-                hasMagentaColor(cs.outlineColor) ||
-                hasMagentaColor(cs.color)
-            ) {
-                return true;
+    function extractPureTexts(root) {
+        if (!root) return '';
+        if (root.nodeType === Node.TEXT_NODE) {
+            const p = root.parentElement;
+            if (!p || p.closest('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]')) {
+                return '';
             }
-            cur = cur.parentElement;
+            return root.nodeValue || '';
         }
-        return false;
-    }
+        if (root.nodeType !== Node.ELEMENT_NODE) return '';
+        if (root.matches('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]')) {
+            return '';
+        }
 
-    function extractMagentaTexts(root) {
-        const out = [];
+        const parts = [];
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
         let n;
         while ((n = walker.nextNode())) {
-            const val = n.nodeValue ? n.nodeValue.trim() : '';
             const p = n.parentElement;
-            if (!val || !p) continue;
-            if (isMagentaTarget(p)) out.push(val);
+            if (!p || p.closest('img, svg, canvas, video, audio, input, textarea, [contenteditable="true"]')) {
+                continue;
+            }
+            const val = (n.nodeValue || '').trim();
+            if (val) parts.push(val);
         }
-        return out.join(' ').trim();
+        return parts.join(' ').trim();
     }
 
     const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
-            if (m.type === 'characterData') {
-                const p = m.target && m.target.parentElement;
-                if (p && isMagentaTarget(p)) {
-                    const t = (m.target.nodeValue || '').replace(/\s+/g, ' ').trim();
-                    if (t) enqueue(t);
-                }
-                continue;
-            }
             for (const node of m.addedNodes) {
-                let t = '';
-                if (node.nodeType === Node.ELEMENT_NODE) {
-                    t = extractMagentaTexts(node);
+                const t = extractPureTexts(node);
+                if (t) enqueue(t);
+            }
+        }
+    });
+
+    function initWatch() {
+        if (!document.body) return;
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initWatch);
+    } else {
+        initWatch();
+    }
+
+    setInterval(() => {
+        try {
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch (_) {}
+
+        if (speakingFlag && startedAt > 0 && Date.now() - startedAt > 46000) {
+            resetState(true);
+            drainQueue();
+            return;
+        }
+        drainQueue();
+    }, 3000);
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            try {
+                if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+            } catch (_) {}
+            if (speakingFlag && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                resetState(false);
+            }
+            drainQueue();
+        }
+    });
+})();
