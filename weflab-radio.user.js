@@ -2,6 +2,8 @@
 // @name         Weflab Magenta Stroke TTS 2.4.17 (Rate 0.8)
 // @version      2.4.17
 // @match        https://weflab.com/page/hN_G2suUlWRrZg/1*
+// @updateURL    https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
+// @downloadURL  https://raw.githubusercontent.com/yeffii/weflab-sfx/main/weflab-radio.user.js
 // @grant        none
 // ==/UserScript==
 
@@ -157,7 +159,7 @@
         if (s.includes('#ff00ff') || s.includes('#f0f') || s.includes('magenta') || s.includes('fuchsia')) {
             return true;
         }
-        return /rgba?\(255,0,255(?:,(?:0?\.\d+|1(?:\.0)?))?\)/.test(s);
+        return /rgba?\(255,0,255(?:,(?:0?\.\d+\vert{}1(?:\.0)?))?\)/.test(s);
     }
 
     function isMagentaTarget(el) {
@@ -208,52 +210,3 @@
                 let t = '';
                 if (node.nodeType === Node.ELEMENT_NODE) {
                     t = extractMagentaTexts(node);
-                } else if (node.nodeType === Node.TEXT_NODE && node.parentElement && isMagentaTarget(node.parentElement)) {
-                    t = (node.nodeValue || '').trim();
-                }
-                t = t.replace(/\s+/g, ' ').trim();
-                if (t) enqueue(t);
-            }
-        }
-    });
-
-    function initWatch() {
-        if (!document.body) return;
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            characterData: true
-        });
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initWatch);
-    } else {
-        initWatch();
-    }
-
-    setInterval(() => {
-        try {
-            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        } catch (_) {}
-
-        if (speakingFlag && startedAt > 0 && Date.now() - startedAt > 46000) {
-            resetState(true);
-            drainQueue();
-            return;
-        }
-        drainQueue();
-    }, 3000);
-
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-            try {
-                if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-            } catch (_) {}
-            if (speakingFlag && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
-                resetState(false);
-            }
-            drainQueue();
-        }
-    });
-})();
